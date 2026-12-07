@@ -38,6 +38,15 @@ services:
       timeout: 3s
       retries: 10
 
+  detection:
+    build: ./services/detection
+    ports:
+      - "8012:8000"
+    environment:
+      GATEWAY_URL: http://gateway:8000
+    depends_on:
+      - gateway
+
   security:
     build: ./services/security
     ports:
@@ -65,6 +74,14 @@ services:
     environment:
       OLLAMA_BASE_URL: http://host.docker.internal:11434
       OLLAMA_MODEL: llama3.2:latest
+      OLLAMA_TIMEOUT_SECONDS: ${OLLAMA_TIMEOUT_SECONDS:-120}
+      TRACEMIND_DB: /data/tracemind.db
+      TRACEMIND_SEED_DEMO: ${TRACEMIND_SEED_DEMO:-true}
+      POSTGRES_DSN: postgresql://tracemind:tracemind@postgres:5432/tracemind
+      KAFKA_BOOTSTRAP: kafka:9092
+      TRACEMIND_API_KEY: ${TRACEMIND_API_KEY:-}
+    volumes:
+      - gatewaydata:/data
 
   dashboard:
     build: ../tracemind-ai-frontend-master
@@ -75,3 +92,4 @@ services:
 
 volumes:
   pgdata:
+  gatewaydata:

@@ -1,16 +1,38 @@
+import asyncio
 import json
 import os
 import sqlite3
 import threading
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Literal
-from urllib import request
+import httpx
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-app = FastAPI(title="TraceMind Gateway", version="2.0.0")
+INTEGRATION_STATUS = {
+    "sqlite": {"status": "connected", "detail": "Persistent application state"},
+    "postgres": {"status": "disabled", "detail": "Not configured"},
+    "kafka": {"status": "disabled", "detail": "Not configured"},
+    "ollama": {"status": "configured", "detail": os.getenv("OLLAMA_MODEL", "llama3.2:latest")},
+}
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    tasks = []
+    if os.getenv("POSTGRES_DSN"):
+        tasks.append(asyncio.create_task(sync_postgres()))
+    if os.getenv("KAFKA_BOOTSTRAP"):
+        tasks.append(asyncio.create_task(sync_kafka()))
+    yield
+    for task in tasks:
+        task.cancel()
+
+
+app = FastAPI(title="TraceMind Gateway", version="2.0.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -18,6 +40,20 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def api_key_auth(request, call_next):
+    api_key = os.getenv("TRACEMIND_API_KEY", "").strip()
+    public_paths = ("/api/health", "/docs", "/openapi.json", "/redoc")
+    if api_key and request.url.path not in public_paths:
+        authorization = request.headers.get("authorization", "")
+        provided = authorization.removeprefix("Bearer ").strip()
+        if provided != api_key:
+            from fastapi.responses import JSONResponse
+            return JSONResponse(status_code=401, content={"detail": "Invalid or missing API key"})
+    return await call_next(request)
+
 
 Severity = Literal["CRITICAL", "HIGH", "MEDIUM", "LOW"]
 Status = Literal["OPEN", "INVESTIGATING", "RESOLVED"]
@@ -222,12 +258,87 @@ class TraceMindStore:
 
 
 STORE = TraceMindStore(os.getenv("TRACEMIND_DB", "./tracemind.db"))
-STORE.seed()
+if os.getenv("TRACEMIND_SEED_DEMO", "false").lower() == "true":
+    STORE.seed()
+
+
+async def sync_postgres():
+    try:
+        import asyncpg
+        dsn = os.getenv("POSTGRES_DSN")
+        pool = await asyncpg.create_pool(dsn)
+        INTEGRATION_STATUS["postgres"] = {"status": "connected", "detail": "Polling PostgreSQL spans"}
+        while True:
+            async with pool.acquire() as connection:
+                rows = await connection.fetch("""
+                    SELECT trace_id, span_id, service_name, name, duration_ms,
+                           status_code, http_status_code, start_time
+                    FROM spans
+                    ORDER BY start_time DESC
+                    LIMIT 200
+                """)
+            for row in rows:
+                status = "error" if row["status_code"] == 2 or (row["http_status_code"] or 0) >= 400 else "ok"
+                STORE.add_span({
+                    "traceId": row["trace_id"], "spanId": row["span_id"],
+                    "service": row["service_name"], "operation": row["name"] or "Unknown operation",
+                    "durationMs": float(row["duration_ms"] or 0), "status": status,
+                    "timestamp": row["start_time"].isoformat() if row["start_time"] else utc_now(),
+                })
+            await asyncio.sleep(float(os.getenv("POSTGRES_POLL_SECONDS", "5")))
+    except Exception as error:
+        INTEGRATION_STATUS["postgres"] = {"status": "error", "detail": str(error)}
+
+
+async def sync_kafka():
+    try:
+        from aiokafka import AIOKafkaConsumer
+        bootstrap = os.getenv("KAFKA_BOOTSTRAP", "kafka:9092")
+        consumer = AIOKafkaConsumer(
+            os.getenv("KAFKA_THREAT_TOPIC", "threat-events"),
+            bootstrap_servers=bootstrap,
+            group_id=os.getenv("KAFKA_GROUP_ID", "tracemind-gateway"),
+            enable_auto_commit=True,
+        )
+        await consumer.start()
+        INTEGRATION_STATUS["kafka"] = {"status": "connected", "detail": "Consuming threat-events"}
+        try:
+            async for message in consumer:
+                try:
+                    threat = json.loads(message.value.decode("utf-8"))
+                    STORE.upsert_threat({
+                        "id": threat.get("finding_id", f"THR-{utc_now()}"),
+                        "type": threat.get("threat_type", "unknown"),
+                        "severity": threat.get("severity", "MEDIUM"),
+                        "sourceIp": threat.get("evidence", {}).get("peer_ip", "unknown"),
+                        "service": threat.get("service_name", "unknown"),
+                        "timestamp": threat.get("timestamp", utc_now()),
+                    })
+                except Exception:
+                    continue
+        finally:
+            await consumer.stop()
+    except Exception as error:
+        INTEGRATION_STATUS["kafka"] = {"status": "error", "detail": str(error)}
 
 
 @app.get("/api/health")
 def health():
     return {"status": "healthy", "service": "gateway", "timestamp": utc_now()}
+
+
+@app.get("/api/system/sources")
+def system_sources():
+    ollama_available = False
+    try:
+        from urllib import request
+        with request.urlopen(f"{os.getenv('OLLAMA_BASE_URL', 'http://127.0.0.1:11434').rstrip('/')}/api/tags", timeout=2) as response:
+            ollama_available = response.status == 200
+    except Exception:
+        pass
+    sources = dict(INTEGRATION_STATUS)
+    sources["ollama"] = {"status": "connected" if ollama_available else "offline", "detail": os.getenv("OLLAMA_MODEL", "llama3.2:latest")}
+    return sources
 
 
 @app.get("/api/dashboard")
@@ -249,19 +360,22 @@ def dashboard():
         "criticalIncidents": sum(i["severity"] == "CRITICAL" and i["status"] != "RESOLVED" for i in incidents),
         "threatsDetected": len(threats),
         "topology": [
-            {"id": "gateway", "name": "API Gateway", "status": "healthy", "requests": 2846, "latency": 84},
-            {"id": "payment", "name": "Payment API", "status": "degraded", "requests": 826, "latency": 2184},
-            {"id": "identity", "name": "Identity API", "status": "healthy", "requests": 512, "latency": 142},
-            {"id": "postgres", "name": "PostgreSQL", "status": "saturated", "requests": 1134, "latency": 1888},
-            {"id": "redis", "name": "Redis", "status": "healthy", "requests": 746, "latency": 8},
+            {
+                "id": service, "name": service,
+                "status": "degraded" if any(i.get("service") == service and i.get("status") != "RESOLVED" for i in incidents) else "healthy",
+                "requests": sum(1 for span in spans if span.get("service") == service),
+                "latency": max((float(span.get("durationMs", 0)) for span in spans if span.get("service") == service), default=0),
+            }
+            for service in sorted({span.get("service") for span in spans if span.get("service")})
         ],
         "timeline": [
-            {"time": "10:15", "requests": 2120, "errors": 22, "p99": 310},
-            {"time": "10:20", "requests": 2264, "errors": 28, "p99": 344},
-            {"time": "10:25", "requests": 2418, "errors": 31, "p99": 402},
-            {"time": "10:30", "requests": 2388, "errors": 46, "p99": 528},
-            {"time": "10:35", "requests": 2612, "errors": 78, "p99": 840},
-            {"time": "10:40", "requests": 2846, "errors": 118, "p99": 2184},
+            {
+                "time": span.get("timestamp", utc_now())[11:16] if len(span.get("timestamp", utc_now())) >= 16 else "-",
+                "requests": 1,
+                "errors": 1 if span.get("status") == "error" else 0,
+                "p99": float(span.get("durationMs", 0)),
+            }
+            for span in spans[-50:]
         ],
     }
 
@@ -400,7 +514,7 @@ def chat(body: ChatRequest):
 
     ollama_url = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
     ollama_model = os.getenv("OLLAMA_MODEL", "llama3.2:latest")
-    ollama_timeout = float(os.getenv("OLLAMA_TIMEOUT_SECONDS", "30"))
+    ollama_timeout = float(os.getenv("OLLAMA_TIMEOUT_SECONDS", "120"))
 
     prompt = (
         "You are TraceMind, a site reliability and security assistant. "
@@ -411,28 +525,29 @@ def chat(body: ChatRequest):
     )
 
     try:
-        payload = json.dumps({
-            "model": ollama_model,
-            "messages": [
-                {"role": "system", "content": "Be an evidence-grounded incident response assistant."},
-                {"role": "user", "content": prompt},
-            ],
-            "stream": False,
-            "options": {"temperature": 0.2},
-        }).encode("utf-8")
-        req = request.Request(
-            f"{ollama_url}/api/chat",
-            data=payload,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with request.urlopen(req, timeout=ollama_timeout) as response:
-            result = json.loads(response.read().decode("utf-8"))
+        with httpx.Client(timeout=ollama_timeout) as client:
+            response = client.post(
+                f"{ollama_url}/api/chat",
+                json={
+                    "model": ollama_model,
+                    "messages": [
+                        {"role": "system", "content": "Be an evidence-grounded incident response assistant."},
+                        {"role": "user", "content": prompt},
+                    ],
+                    "stream": False,
+                    "options": {"temperature": 0.2},
+                },
+            )
+            response.raise_for_status()
+            result = response.json()
         answer = result.get("message", {}).get("content", "").strip() or fallback_answer
         provider = "ollama"
-    except Exception:
+    except Exception as error:
         answer = fallback_answer
         provider = "fallback"
+        provider_error = f"{type(error).__name__}: {error}"
+    else:
+        provider_error = None
 
     STORE.add_chat(body.incidentId, body.message, answer, provider)
 
@@ -441,5 +556,6 @@ def chat(body: ChatRequest):
         "incidentId": incident["id"] if incident else None,
         "provider": provider,
         "model": ollama_model if provider == "ollama" else None,
+        "providerError": provider_error,
         "timestamp": utc_now(),
     }

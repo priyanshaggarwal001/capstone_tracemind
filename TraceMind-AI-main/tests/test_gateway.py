@@ -1,5 +1,9 @@
+import os
 import sys
 from pathlib import Path
+
+os.environ["TRACEMIND_SEED_DEMO"] = "true"
+os.environ["TRACEMIND_DB"] = str(Path(__file__).resolve().parents[1] / "test-tracemind.db")
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "services" / "gateway"))
 

@@ -16,6 +16,8 @@ exporters:
     endpoint: http://telemetry:8000
   otlphttp/security:
     endpoint: http://security:8000
+  otlphttp/detection:
+    endpoint: http://detection:8000
   debug:
     verbosity: detailed
 
@@ -24,7 +26,7 @@ service:
     traces:
       receivers: [otlp]
       processors: [batch]
-      exporters: [otlphttp/telemetry, otlphttp/security, debug]
+      exporters: [otlphttp/telemetry, otlphttp/security, otlphttp/detection, debug]
   telemetry:
     logs:
       level: info

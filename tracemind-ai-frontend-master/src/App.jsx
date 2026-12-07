@@ -63,6 +63,7 @@ export default function App() {
   const [chatInput, setChatInput] = useState('')
   const [messages, setMessages] = useState([{ role: 'assistant', text: 'I can explain the current incident, its likely root cause, impact, and recommended next action.' }])
   const [healthy, setHealthy] = useState(true)
+  const [sources, setSources] = useState({})
 
   useEffect(() => {
     const refresh = () => {
@@ -72,6 +73,7 @@ export default function App() {
         api('/api/security/threats').then(setThreats),
         api('/api/telemetry/spans').then(setSpans),
         api('/api/health').then(() => setHealthy(true)).catch(() => setHealthy(false)),
+        api('/api/system/sources').then(setSources).catch(() => setSources({})),
       ])
     }
     refresh()
@@ -110,7 +112,7 @@ export default function App() {
       <aside className="sidebar">
         <div className="brand"><div className="brand-mark"><Activity size={18} /></div><div><strong>TraceMind</strong><span>AI Observability</span></div></div>
         <nav>{navItems.map(([id, Icon, label]) => <button key={id} className={active === id ? 'nav-item active' : 'nav-item'} onClick={() => setActive(id)}><Icon size={17} /><span>{label}</span></button>)}</nav>
-        <div className="cluster"><span className={healthy ? 'live-dot' : 'live-dot offline'} /><span>{healthy ? 'Cluster connected' : 'Demo mode'}</span></div>
+        <div className="cluster"><span className={healthy ? 'live-dot' : 'live-dot offline'} /><span>{healthy ? `${Object.values(sources).filter((source) => source.status === 'connected').length} sources live` : 'Gateway offline'}</span></div>
       </aside>
 
       <main>
