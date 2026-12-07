@@ -1,0 +1,21 @@
+1. docker compose exec postgres psql -U tracemind -d tracemind -c "SELECT count(*) FROM spans;"
+2. docker compose exec postgres psql -U tracemind -d tracemind -c "SELECT left(trace_id,8) AS trace, span_count, error_count, services FROM traces ORDER BY start_time DESC LIMIT 8;"
+3. docker compose exec postgres psql -U tracemind -d tracemind -c "SELECT service_name, http_method, http_target, http_status_code, round(duration_ms::numeric,1) AS ms FROM spans WHERE trace_id LIKE 'PREFIX%' ORDER BY start_time;"
+4. curl.exe http://localhost:8000/health/all
+Start-Sleep 8
+docker compose logs security --since 1m | Select-String "THREAT"
+5. $env:ALLOWED_PORTS = "9999"
+docker compose up -d --build security
+Start-Sleep 10
+curl.exe http://localhost:8000/health/all
+Start-Sleep 8
+docker compose logs security --since 1m | Select-String "THREAT|published"
+6. docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server kafka:9092 --topic threat-events --from-beginning --timeout-ms 10000
+
+
+
+RUN FIRST
+Remove-Item Env:ALLOWED_PORTS -ErrorAction SilentlyContinue
+docker compose up -d --build kafka postgres security telemetry collector
+Start-Sleep 20
+docker compose exec postgres psql -U tracemind -d tracemind -c "TRUNCATE spans, traces;"
